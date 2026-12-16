@@ -22,9 +22,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from abc_minimal.checkpointing import (
     check_topology,
+    fsdp_state_dicts,
     load_checkpoint,
     model_state_dict,
-    fsdp_state_dicts,
     restore_training_state,
     save_checkpoint,
     update_last,
@@ -77,7 +77,7 @@ def batch_to_device(batch, device, embedder, camera_keys):
 
     DiT: images stay a per-camera dict and prompts are CLIP-encoded into
     ``task_vec_clip``. VLA: images are stacked to ``(B, n_cam, C, H, W)`` and the
-    raw prompt strings are carried through to the Gemma tokenizer.
+    raw prompt strings are carried through to the backbone tokenizer.
     """
     out = {
         "state": batch["state"].to(device, non_blocking=True),
@@ -141,10 +141,9 @@ def _shard_vla(model, world, local_world):
     else:
         # Full FSDP: shard across the whole world (single node, or ragged layout).
         mesh = init_device_mesh("cuda", (world,), mesh_dim_names=("shard",))
-    gemma = model.vla.gemma_model
     for block in (
-        *gemma.model.layers,
-        *gemma.siglip_vision_model.encoder_blocks,
+        *model.vla.decoder_layers,
+        *model.vla.vision_blocks,
         *model.diffusion_head.blocks,
     ):
         fully_shard(block, mesh=mesh)
@@ -155,11 +154,11 @@ def _build_optimizer(model, config, is_vla, rank=0):
     """AdamW with a lower LR for the vision/backbone param group.
 
     DiT: the img_backbone group is scaled by ``optim.vision_lr_scale``.
-    VLA: the Gemma+SigLIP backbone group is scaled by ``optim.backbone_lr_scale``.
+    VLA: the multimodal backbone group is scaled by ``optim.backbone_lr_scale``.
     """
     if is_vla:
         backbone = [
-            p for p in model.vla.gemma_model.parameters() if p.requires_grad
+            p for p in model.vla.encoder.parameters() if p.requires_grad
         ]
         scale = config.optim.backbone_lr_scale
     else:
@@ -335,12 +334,12 @@ def main(config: TrainConfig):
             config, cache_root, device, resume_ckpt, rank, distributed
         )
     model = model.to(device)
-    if is_vla and config.compile_siglip:
+    if is_vla and config.compile_vision:
         # Compiled backward runs outside autocast.
         import torch._functorch.config as functorch_config
 
         functorch_config.backward_pass_autocast = "off"
-        model.vla.gemma_model.siglip_vision_model.compile(fullgraph=False)
+        model.vla.vision_tower.compile(fullgraph=False)
 
     fsdp = is_vla and config.fsdp
     if fsdp:
@@ -357,7 +356,7 @@ def main(config: TrainConfig):
                                source=config.resume_from,
                                fsdp_model=model if fsdp else None)
 
-    # torch.compile: DiT compiles the whole module; VLA only its SigLIP tower
+    # torch.compile: DiT compiles the whole module; VLA only its vision tower
     # (handled above), so skip the whole-module compile for VLA.
     if config.compile and not is_vla:
         model = torch.compile(model, fullgraph=True)
@@ -378,7 +377,7 @@ def main(config: TrainConfig):
     if hasattr(module, "_orig_mod"):
         module = module._orig_mod
 
-    # Conditioning: DiT uses a CLIP text embedder; VLA feeds raw prompts to Gemma.
+    # Conditioning: DiT uses a CLIP text embedder; VLA feeds raw prompts to the backbone.
     embedder = None
     if not is_vla:
         if distributed and rank != 0:
@@ -401,7 +400,7 @@ def main(config: TrainConfig):
                 print("\033[93m[operator] WARNING: operator prompting is enabled but "
                       f"{config.prompt.operator_label_map_path} contains no label maps; "
                       "training continues without operator conditioning\033[0m")
-    # VLA lets SigLIP own image normalization (raw [0, 1]); DiT normalizes per backbone.
+    # VLA lets the backbone own image normalization (raw [0, 1]); DiT normalizes per backbone.
     norm_preset = None if is_vla else "auto"
     data_model_config = config.vla_model if is_vla else config.model
     train_loader, train_components = build_train_loader(

@@ -1,7 +1,7 @@
 """Launch ABC training.
 
 Trains the ABC-DiT policy by default, or ABC-VLA with
-``--policy vla`` (supply the Gemma base checkpoint via
+``--policy vla`` (supply the local backbone checkpoint via
 ``--vla-model.backbone.checkpoint``). Run ``python train.py --help`` for the
 full flag surface."""
 

@@ -360,7 +360,7 @@ class VLAInferencePolicy(InferencePolicy):
         ckpt = torch.load(
             checkpoint, map_location="cpu", weights_only=False, mmap=True
         )
-        # Check the architecture before building 4B parameters of it.
+        # Check the architecture before building the parameters of it.
         if not validate_vla_checkpoint_config(
             self.model_config, ckpt, source=str(checkpoint)
         ):
@@ -385,17 +385,14 @@ class VLAInferencePolicy(InferencePolicy):
     fast_inference_replay_warmups = 4
 
     def _compile_for_fast_inference(self, compile_mode: str) -> None:
-        """Compile SigLIP, the Gemma decoder, and the head's velocity network.
+        """Compile the vision and language encoders, and the head's velocity network.
 
         Every shape is static (fixed_seq_len tokens, chunk_length actions), so
         graph replay removes the ~3k kernel launches that dominate at batch 1.
         """
         kwargs: dict[str, Any] = {"dynamic": False, "mode": compile_mode or None}
-        gemma = self.model.vla.gemma_model
-        gemma.siglip_vision_model.forward = torch.compile(  # type: ignore[method-assign]
-            gemma.siglip_vision_model.forward, **kwargs
-        )
-        gemma.model.forward = torch.compile(gemma.model.forward, **kwargs)  # type: ignore[method-assign]
+        for tower in (self.model.vla.vision_tower, self.model.vla.decoder):
+            tower.forward = torch.compile(tower.forward, **kwargs)
         head = self.model.diffusion_head
         head.predict_velocity = torch.compile(head.predict_velocity, **kwargs)  # type: ignore[method-assign]
 

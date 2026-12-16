@@ -131,8 +131,9 @@ If you have fewer GPUs than 8 you need to reduce nproc per node or if you have l
 
 ### ABC-VLA Training
 
-A diffusion-only port of the Gemma 3 VLA: Gemma 3 4B with SigLIP at 224x224, one
-selectable Gemma feature layer, QK-normalized learned-query pooling, a state token
+ABC-VLA supports Gemma 3 4B with SigLIP (default) and Qwen3.5-0.8B with its
+native vision encoder. Both use 224x224 images, one selectable decoder
+feature layer, QK-normalized learned-query pooling, a state token
 plus optional direct state conditioning, and a small AdaLN DiT head. FAST tokens
 and the alternative conditioners are not included. VLA training supports FSDP
 with the restrictions described below.
@@ -148,11 +149,37 @@ uv run torchrun --standalone --nproc-per-node 8 train.py \
     --flow.num-diffusion-draws 4
 ```
 
+For Qwen, download the single Safetensors file from
+[Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/main).
+The tokenizer ships in `abc_minimal/qwen/`. Training and inference run locally
+without Transformers.
+
+```bash
+uv run python train.py --policy vla \
+    --vla-model.backbone.name qwen3.5-0.8b \
+    --vla-model.backbone.checkpoint /path/to/model.safetensors-00001-of-00001.safetensors
+```
+
+Keep `--vla-model.backbone.name qwen3.5-0.8b` when resuming, finetuning or
+evaluating a Qwen VLA checkpoint. Those paths do not require the base file.
+Qwen accepts feature layers 0–23 or -24 through -1. The default -1 selects
+the final block before normalization. Image size must be a multiple of 32.
+At 224 pixels each camera uses 49 features plus two boundary tokens. Three
+cameras, a projected state token and the end-of-text action cue leave 101
+prompt tokens at the default sequence length of 256.
+
+Use `--vla-model.backbone.no-train-vision` to freeze either vision tower.
+Use `--compile-vision` to compile the selected vision tower during VLA training.
+
+Run the small CPU parity test with
+`uv run --with transformers==5.5.4 python -m unittest discover -s tests`.
+It uses random weights and needs no model download.
+
 The `--prompt.*` subtask and operator options apply to the VLA as to the DiT;
 neither has been validated for it. `--fsdp` shards parameters, gradients, and
 Adam state across the ranks instead of replicating them, roughly halving
 per-GPU memory on two GPUs. Launch with `torchrun --nproc-per-node` greater
-than 1; `--fsdp` is VLA-only and cannot be combined with `--compile-siglip`.
+than 1; `--fsdp` is VLA-only and cannot be combined with `--compile-vision`.
 
 ### Finetuning from a released checkpoint
 
@@ -324,6 +351,7 @@ cases. Bundled license texts live under `assets/third_party/`.
 | [openpi](https://github.com/Physical-Intelligence/openpi) | Apache 2.0 | [`assets/third_party/openpi/LICENSE`](assets/third_party/openpi/LICENSE) | Adapted (`deploy/client/websocket_client_policy.py`, `deploy/client/msgpack_numpy.py`) | Websocket inference client skeleton + msgpack NumPy serialization |
 | [msgpack-numpy](https://github.com/lebedov/msgpack-numpy) | BSD 3-Clause | [`assets/third_party/msgpack_numpy/LICENSE.md`](assets/third_party/msgpack_numpy/LICENSE.md) | Adapted (`deploy/client/msgpack_numpy.py`, via openpi) | NumPy serialization strategy for msgpack |
 | [Gemma](https://ai.google.dev/gemma) | Apache 2.0 (code); Gemma Terms of Use (weights) | [`assets/third_party/gemma/LICENSE`](assets/third_party/gemma/LICENSE) | Adapted (`abc_minimal/gemma/`); base checkpoint supplied by the user | Gemma 3 model + SentencePiece tokenizer for ABC-VLA |
+| [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | Apache 2.0 | [License](abc_minimal/qwen/LICENSE) | Official tokenizer bundled, weights supplied by the user | Vision and language backbone for ABC-VLA |
 | [SigLIP](https://github.com/google-research/big_vision) | Apache 2.0 | [`assets/third_party/gemma/LICENSE`](assets/third_party/gemma/LICENSE) | Adapted (`abc_minimal/gemma/siglip_vision/`) | SigLIP vision encoder for ABC-VLA |
 
 ### Gemma weights terms of use

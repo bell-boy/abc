@@ -1,4 +1,4 @@
-"""ABC-VLA: a Gemma/SigLIP context encoder feeding a DiT action head."""
+"""ABC-VLA: a multimodal context encoder feeding a DiT action head."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from abc_minimal.gemma import config as gemma_config
 from abc_minimal.gemma import model as gemma_model
 from abc_minimal.gemma.gemma3_model import Gemma3ForMultimodalLM
 from abc_minimal.gemma.preprocessor import tokenize_raw_input
+from abc_minimal.qwen.backbone import QwenVLABackbone
 
 STATE_TOKEN_TAG = "<state>"
 ACTION_START_TAG = "<action_start>"
@@ -533,16 +534,33 @@ class GemmaVLABackbone(nn.Module):
         if config.load_base_checkpoint:
             self.load_base_checkpoint(config.checkpoint)
 
+    @property
+    def encoder(self):
+        return self.gemma_model
+
+    @property
+    def vision_tower(self):
+        return self.encoder.siglip_vision_model
+
+    @property
+    def decoder(self):
+        return self.encoder.model
+
+    @property
+    def decoder_layers(self):
+        return self.decoder.layers
+
+    @property
+    def vision_blocks(self):
+        return self.vision_tower.encoder_blocks
+
     def _configure_gradients(self):
         for parameter in self.gemma_model.parameters():
             parameter.requires_grad = self.config.train_backbone
         self.gemma_model.text_token_embedder.weight.requires_grad = (
             self.config.train_backbone and self.config.train_token_embedding
         )
-        for parameter in self.gemma_model.siglip_vision_model.parameters():
-            parameter.requires_grad = (
-                self.config.train_backbone and self.config.train_siglip
-            )
+        self.vision_tower.requires_grad_(self.config.train_backbone and self.config.train_vision)
         if not self.config.proprio_token:
             for parameter in self.state_proj_mlp.parameters():
                 parameter.requires_grad = False
@@ -750,29 +768,30 @@ class GemmaVLABackbone(nn.Module):
 
 
 class VLAPolicy(nn.Module):
-    """Gemma/SigLIP backbone, attention-pooled conditioning, and a diffusion action head."""
+    """Multimodal backbone, attention-pooled conditioning, and a diffusion action head."""
 
     def __init__(
         self,
         config: VLAModelConfig,
         *,
-        gemma_model_config: gemma_config.GemmaConfig | None = None,
         backbone_dtype: torch.dtype = torch.float32,
         backbone_autocast: bool = True,
     ):
         super().__init__()
         errors = validate_vla_model_config(config)
-        if gemma_model_config is None and errors:
+        if errors:
             raise ValueError("Invalid VLA model config:\n  - " + "\n  - ".join(errors))
         self.config = config
         self.backbone_autocast = backbone_autocast
-        self.vla = GemmaVLABackbone(
+        backbone = GemmaVLABackbone
+        if config.backbone.name == "qwen3.5-0.8b":
+            backbone = QwenVLABackbone
+        self.vla = backbone(
             config.backbone,
             state_dim=config.dit.state_dim,
-            model_config=gemma_model_config,
             parameter_dtype=backbone_dtype,
         )
-        num_layers = len(self.vla.gemma_model.model.layers)
+        num_layers = len(self.vla.decoder_layers)
         feature_layer = config.backbone.feature_layer
         self.feature_layer = (
             feature_layer if feature_layer >= 0 else num_layers + feature_layer
@@ -913,7 +932,7 @@ class VLAPolicy(nn.Module):
 
 def inference_model_config(config: VLAModelConfig) -> VLAModelConfig:
     """Architecture-only copy: inference loads released weights over the graph,
-    so the trainer's Gemma base checkpoint is neither present nor wanted."""
+    so the trainer's base checkpoint is neither present nor wanted."""
     out = copy.deepcopy(config)
     out.backbone.load_base_checkpoint = False
     out.backbone.checkpoint = None

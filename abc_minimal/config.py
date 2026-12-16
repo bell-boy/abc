@@ -26,7 +26,7 @@ class OptimConfig:
     adam_epsilon: float = 1e-8
     max_grad_norm: float = 10.0
     vision_lr_scale: float = 1.0
-    # VLA policy only: LR multiplier for the Gemma/SigLIP backbone param group.
+    # VLA policy only: LR multiplier for the VLA backbone param group.
     backbone_lr_scale: float = 1.0
 
 
@@ -143,7 +143,7 @@ class TrainConfig:
     """Minimal ABC training: the CLIP/DINOv3 ABC-DiT policy (default) or the
     ABC-VLA, selected with ``--policy {dit,vla}``. Both share this
     single entry point (``train.py``), training loop, optimizer/scheduler,
-    validation, and checkpoint format; ``--policy vla`` swaps in the Gemma
+    validation, and checkpoint format; ``--policy vla`` swaps in the multimodal
     backbone (``--vla-model.*``) and enables the VLA-only optim/flow knobs."""
     policy: Literal["dit", "vla"] = "dit"
 
@@ -174,9 +174,8 @@ class TrainConfig:
     # across nodes); single node uses flat full FSDP. See train_loop._shard_vla.
     fsdp: bool = False
     compile: bool = True
-    # VLA policy only: torch.compile the SigLIP tower (the Gemma stack is not
-    # compiled). The DiT policy uses `compile` above.
-    compile_siglip: bool = False
+    # VLA only. Compile the selected vision tower during training.
+    compile_vision: bool = False
 
     log_every: int = 20
     val_every: int = 2500
@@ -199,20 +198,27 @@ class TrainConfig:
 
 
 @dataclass
-class GemmaVLAConfig:
-    """Gemma 3 4B/SigLIP backbone settings for ABC-VLA."""
+class VLABackboneConfig:
+    """Local Gemma 3 4B or Qwen3.5-0.8B backbone settings."""
+    name: Literal["gemma", "qwen3.5-0.8b"] = "gemma"
     checkpoint: str | None = None
     load_base_checkpoint: bool = True
     image_size: int = 224
     fixed_seq_len: int = 256
     feature_layer: int = -1
     train_backbone: bool = True
-    train_siglip: bool = True
+    train_vision: bool = True
     activation_checkpointing: bool = True
     proprio_token: bool = True
-    # The 262k-row token table only gets gradient on the prompt's few tokens;
-    # training it costs a dense 671M-parameter gradient, all-reduce, and Adam state.
+    # Only the few token rows used by the prompt receive nonzero gradients,
+    # but training allocates dense gradients and Adam state for the full table.
+    # DDP also all-reduces the entire gradient on every synchronized step.
+    # Gemma has 262,144 × 2,560 (~671M parameters), Qwen 248,320 × 1,024 (~254M).
     train_token_embedding: bool = False
+
+    @property
+    def num_layers(self):
+        return 24 if self.name == "qwen3.5-0.8b" else 34
 
 
 @dataclass
@@ -238,7 +244,7 @@ class VLAModelConfig:
     Prompt composition (task/subtask/operator) is shared with the DiT policy
     and configured via ``config.prompt`` (see ``PromptConfig``)."""
     camera_keys: tuple[str, ...] = ("top", "left", "right")
-    backbone: GemmaVLAConfig = field(default_factory=GemmaVLAConfig)
+    backbone: VLABackboneConfig = field(default_factory=VLABackboneConfig)
     dit: VLADiTConfig = field(default_factory=VLADiTConfig)
 
     @property
@@ -368,8 +374,10 @@ def validate_train_config(
 
     if config.load_pretrained and config.resume_from:
         errors.append("--load-pretrained and --resume-from are mutually exclusive")
-    if config.fsdp and (config.policy != "vla" or config.compile_siglip):
-        errors.append("--fsdp is VLA-only and excludes --compile-siglip")
+    if config.compile_vision and config.policy != "vla":
+        errors.append("--compile-vision requires --policy vla")
+    if config.fsdp and (config.policy != "vla" or config.compile_vision):
+        errors.append("--fsdp is VLA-only and excludes --compile-vision")
 
     if (
         min(config.batch_size, config.train_steps, config.log_every, config.val_every,
@@ -481,10 +489,18 @@ def validate_vla_model_config(model: VLAModelConfig) -> list[str]:
         or dit.hidden_size % 2
     ):
         errors.append("VLA hidden_size must be divisible by DiT and pool head counts")
-    if backbone.image_size % 14:
+    if backbone.name == "qwen3.5-0.8b":
+        if backbone.image_size % 32:
+            errors.append("Qwen image_size must be divisible by 32")
+        minimum = len(model.camera_keys) * ((backbone.image_size // 32)**2 + 2)
+        if minimum + int(backbone.proprio_token) + 1 > backbone.fixed_seq_len:
+            errors.append("Qwen fixed_seq_len cannot fit camera and boundary tokens")
+    elif backbone.name != "gemma":
+        errors.append(f"Unknown VLA backbone {backbone.name}")
+    elif backbone.image_size % 14:
         errors.append("Gemma SigLIP image_size must be divisible by patch size 14")
-    if not -34 <= backbone.feature_layer < 34:
-        errors.append("feature_layer must resolve to one of the 34 Gemma 3 4B blocks")
+    if not -backbone.num_layers <= backbone.feature_layer < backbone.num_layers:
+        errors.append(f"feature_layer must resolve to one of {backbone.num_layers} blocks")
     return errors
 
 
@@ -506,8 +522,8 @@ def _vla_model_values(model: VLAModelConfig) -> dict[str, object]:
         "camera_keys": tuple(model.camera_keys),
         "backbone.image_size": model.backbone.image_size,
         "backbone.fixed_seq_len": model.backbone.fixed_seq_len,
-        # -1 and 33 name the same layer in the 34-block Gemma 3 4B model.
-        "backbone.feature_layer": model.backbone.feature_layer % 34,
+        "backbone.name": model.backbone.name,
+        "backbone.feature_layer": model.backbone.feature_layer % model.backbone.num_layers,
         "backbone.proprio_token": model.backbone.proprio_token,
         "dit.hidden_size": model.dit.hidden_size,
         "dit.depth": model.dit.depth,
@@ -530,6 +546,8 @@ def _nested_vla_checkpoint_values(
     missing = []
     for name in names:
         value = _nested_value(raw, *name.split("."))
+        if value is _MISSING and name == "backbone.name":
+            value = "gemma"
         if value is _MISSING:
             missing.append(name)
         else:
@@ -619,12 +637,13 @@ def validate_vla_checkpoint_config(
         saved, missing = _legacy_vla_checkpoint_values(raw)
 
     expected = _vla_model_values(model)
+    saved.setdefault("backbone.name", "gemma")
     if "camera_keys" in saved:
         saved["camera_keys"] = tuple(saved["camera_keys"])
     if "backbone.feature_layer" in saved:
         feature_layer = saved["backbone.feature_layer"]
         if isinstance(feature_layer, int):
-            saved["backbone.feature_layer"] = feature_layer % 34
+            saved["backbone.feature_layer"] = feature_layer % model.backbone.num_layers
 
     problems = [f"{name}: missing from {metadata_name}" for name in missing]
     for name, cli_value in expected.items():
