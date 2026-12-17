@@ -10,6 +10,7 @@ conditioned, and the training/sampling forward calls.
 
 import os
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -301,6 +302,17 @@ def _build_vla_model(config, cache_root, device, resume_ckpt, rank):
     return model, norm_stats
 
 
+def _backward_microbatch(model, batch, flow, accumulation, final):
+    """Average equal microbatches and reduce across ranks on the last one."""
+    # DDP requires both forward and backward inside no_sync.
+    with model.no_sync() if isinstance(model, DDP) and not final else nullcontext():
+        loss = model(batch, **flow)
+        if accumulation > 1:
+            loss = loss / accumulation
+        loss.backward()
+    return loss.detach()
+
+
 def main(config: TrainConfig):
     is_vla = config.policy == "vla"
     cache_root = Path(config.cache_root).expanduser()
@@ -321,7 +333,7 @@ def main(config: TrainConfig):
     resume_ckpt, resume_step = (None, 0)
     if config.resume_from:
         resume_ckpt, resume_step = load_checkpoint(config.resume_from)
-        check_topology(resume_ckpt, batch_size=config.batch_size,
+        check_topology(resume_ckpt, batch_size=config.update_batch_size,
                        data_world=data_scope.world, rank=rank)
 
     torch.manual_seed(config.seed + rank)
@@ -370,9 +382,16 @@ def main(config: TrainConfig):
             "find_unused_parameters": False,
             "gradient_as_bucket_view": True,
         }
-        if not is_vla:
-            ddp_kwargs.update(static_graph=True, bucket_cap_mb=256)
+        ddp_kwargs["bucket_cap_mb"] = config.ddp_bucket_mb or (64 if is_vla else 256)
+        if not is_vla and config.accumulation_steps == 1:
+            ddp_kwargs["static_graph"] = True
         model = DDP(model, **ddp_kwargs)
+        if config.ddp_bf16:
+            from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import bf16_compress_hook
+
+            model.register_comm_hook(None, bf16_compress_hook)
+    elif config.ddp_bf16:
+        raise ValueError("--ddp-bf16 requires a distributed launch")
     module = model.module if isinstance(model, DDP) else model
     if hasattr(module, "_orig_mod"):
         module = module._orig_mod
@@ -452,13 +471,18 @@ def main(config: TrainConfig):
         flow["num_diffusion_draws"] = config.flow.num_diffusion_draws
     model.train()
     global_step = resume_step
+    accumulation = config.accumulation_steps
     t_last = time.monotonic()
-    for batch in train_loader:
+    for index, batch in enumerate(train_loader):
         if global_step >= config.train_steps:
             break
+        micro = index % accumulation
+        final = micro == accumulation - 1
         batch = batch_to_device(batch, device, embedder, camera_keys)
-        loss = model(batch, **flow)
-        loss.backward()
+        loss = _backward_microbatch(model, batch, flow, accumulation, final)
+        update_loss = loss if micro == 0 else update_loss + loss
+        if not final:
+            continue
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), config.optim.max_grad_norm))
         optimizer.step()
         # Free the gradients now rather than after the next forward: 13.7 GiB less live during it.
@@ -467,7 +491,7 @@ def main(config: TrainConfig):
         global_step += 1
 
         if global_step % config.log_every == 0:
-            loss_d = loss.detach()
+            loss_d = update_loss
             if distributed:
                 dist.all_reduce(loss_d, op=dist.ReduceOp.AVG)
             if rank == 0:
@@ -499,7 +523,7 @@ def main(config: TrainConfig):
                 model_config = asdict(config.vla_model) if is_vla else None
                 save_checkpoint(path, module=module, optimizer=optimizer, scheduler=scheduler,
                                 global_step=global_step, norm_stats=norm_stats,
-                                batch_size=config.batch_size, data_world=data_scope.world,
+                                batch_size=config.update_batch_size, data_world=data_scope.world,
                                 model_config=model_config, train_config=asdict(config),
                                 model_state=model_state, optimizer_state=optimizer_state)
                 update_last(output_dir, path)

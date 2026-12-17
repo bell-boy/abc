@@ -155,6 +155,10 @@ class TrainConfig:
     output_dir: str | None = None
     seed: int = 123
     batch_size: int = 90
+    # Number of equal per-rank batches per optimizer update.
+    accumulation_steps: int = 1
+    # None keeps the policy default (64 MiB for VLA, 256 MiB for DiT).
+    ddp_bucket_mb: int | None = None
     num_workers: int = 16
     train_steps: int = 75_000
 
@@ -173,6 +177,8 @@ class TrainConfig:
     # Multi-node automatically uses HSDP (shard within node over NVLink, replicate
     # across nodes); single node uses flat full FSDP. See train_loop._shard_vla.
     fsdp: bool = False
+    # DDP only. Reduce gradients in BF16 while keeping FP32 AdamW state.
+    ddp_bf16: bool = False
     compile: bool = True
     # VLA only. Compile the selected vision tower during training.
     compile_vision: bool = False
@@ -192,6 +198,10 @@ class TrainConfig:
     model: DiTConfig = field(default_factory=DiTConfig)
     # VLA policy architecture (used when policy="vla").
     vla_model: "VLAModelConfig" = field(default_factory=lambda: VLAModelConfig())
+
+    @property
+    def update_batch_size(self) -> int:
+        return self.batch_size * self.accumulation_steps
 
     def resolve_mixture(self) -> list[MixtureComponent]:
         return self.mixture if self.mixture else MIXTURE_PRESETS[self.mixture_preset]
@@ -378,6 +388,12 @@ def validate_train_config(
         errors.append("--compile-vision requires --policy vla")
     if config.fsdp and (config.policy != "vla" or config.compile_vision):
         errors.append("--fsdp is VLA-only and excludes --compile-vision")
+    if config.accumulation_steps < 1 or (config.fsdp and config.accumulation_steps > 1):
+        errors.append("accumulation_steps must be positive and equal 1 for FSDP")
+    if config.ddp_bucket_mb is not None and config.ddp_bucket_mb <= 0:
+        errors.append("ddp_bucket_mb must be positive")
+    if config.ddp_bf16 and config.fsdp:
+        errors.append("--ddp-bf16 requires DDP")
 
     if (
         min(config.batch_size, config.train_steps, config.log_every, config.val_every,

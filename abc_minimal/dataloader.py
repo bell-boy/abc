@@ -493,7 +493,7 @@ def build_train_loader(config, components, norm_stats, data_scope, resume_step,
     train_sampler = GlobalStepSampler(
         start_step=resume_step,
         stop_step=config.train_steps,
-        batch_size=config.batch_size,
+        batch_size=config.update_batch_size,
         data_rank=data_scope.rank,
         data_world=data_scope.world,
     )

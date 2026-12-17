@@ -28,6 +28,7 @@ class QwenConfig:
     vision_depth: int = 12
     vision_intermediate: int = 3072
     position_side: int = 48
+    use_fla: bool = False
 
 
 def run_blocks(blocks, x, angles, checkpointing):
@@ -52,6 +53,7 @@ class VisionAttention(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.heads = c.vision_heads
+        self.use_fla = c.use_fla
         self.qkv = nn.Linear(c.vision_width, 3 * c.vision_width)
         self.proj = nn.Linear(c.vision_width, c.vision_width)
 
@@ -59,7 +61,18 @@ class VisionAttention(nn.Module):
         q, k, v = (
             self.qkv(x).view(*x.shape[:2], 3, self.heads, -1).permute(2, 0, 3, 1, 4)
         )
-        y = F.scaled_dot_product_attention(rotate(q, rope), rotate(k, rope), v)
+        if self.use_fla and q.is_cuda and q.dtype == torch.bfloat16 and q.size(-1) == 64:
+            from fla.modules.rotary.ops import rotary_embedding
+
+            # Vision uses full-head RoPE with duplicate angle halves. FLA
+            # expects one half of the cache and a time-major head layout.
+            half = q.size(-1) // 2
+            cos, sin = (p[:, :half].to(q.dtype).contiguous() for p in rope)
+            q = rotary_embedding(q.transpose(1, 2).contiguous(), cos, sin).transpose(1, 2)
+            k = rotary_embedding(k.transpose(1, 2).contiguous(), cos, sin).transpose(1, 2)
+        else:
+            q, k = rotate(q, rope), rotate(k, rope)
+        y = F.scaled_dot_product_attention(q, k, v)
         return self.proj(y.transpose(1, 2).reshape_as(x))
 
 
@@ -125,11 +138,16 @@ class Vision(nn.Module):
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, width):
+    def __init__(self, width, use_fla=False):
         super().__init__()
+        self.use_fla = use_fla
         self.weight = nn.Parameter(torch.zeros(width))
 
     def forward(self, x):
+        if self.use_fla and x.is_cuda and (x.dtype == torch.bfloat16 or torch.is_autocast_enabled("cuda")):
+            from fla.modules.norm.layernorm import rms_norm
+
+            return rms_norm(x, 1 + self.weight.float(), None, eps=1e-6)
         return (
             F.rms_norm(x.float(), (x.size(-1),), eps=1e-6) * (1 + self.weight.float())
         ).to(x.dtype)
@@ -143,8 +161,8 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(c.hidden_size, c.kv_heads * self.d, bias=False)
         self.v_proj = nn.Linear(c.hidden_size, c.kv_heads * self.d, bias=False)
         self.o_proj = nn.Linear(c.heads * self.d, c.hidden_size, bias=False)
-        self.q_norm = RMSNorm(self.d)
-        self.k_norm = RMSNorm(self.d)
+        self.q_norm = RMSNorm(self.d, c.use_fla)
+        self.k_norm = RMSNorm(self.d, c.use_fla)
 
     def forward(self, x, rope):
         shape = (*x.shape[:2], -1, self.d)
@@ -197,9 +215,20 @@ def delta_rule(q, k, v, g, beta):
         return torch.cat(outputs, 2).transpose(1, 2)
 
 
+def fla_delta_rule(q, k, v, g, beta):
+    """Run the same causal recurrence with FLA's chunked CUDA kernels."""
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    out, _ = chunk_gated_delta_rule(
+        q, k, v, g, beta, use_qk_l2norm_in_kernel=True
+    )
+    return out
+
+
 class DeltaNet(nn.Module):
     def __init__(self, c):
         super().__init__()
+        self.use_fla = c.use_fla
         self.d = c.linear_dim
         h = c.linear_heads
         w = h * self.d
@@ -214,14 +243,29 @@ class DeltaNet(nn.Module):
         self.out_proj = nn.Linear(w, c.hidden_size, bias=False)
 
     def forward(self, x, rope):
-        y = self.conv1d(self.in_proj_qkv(x).transpose(1, 2))[:, :, : x.size(1)]
-        q, k, v = (
-            F.silu(y.transpose(1, 2)).reshape(*x.shape[:2], 3, -1, self.d).unbind(2)
-        )
+        packed = self.in_proj_qkv(x)
+        use_fla = self.use_fla and packed.is_cuda and packed.dtype in (torch.bfloat16, torch.float16)
+        if use_fla:
+            from fla.modules.causal_conv1d import causal_conv1d
+            from fla.modules.norm.fused_norm_gate import rms_norm_gated
+
+            # The Triton kernel consumes [batch, time, channels] directly.
+            weight = self.conv1d.weight.squeeze(1).to(packed.dtype)
+            y, _ = causal_conv1d(packed, weight, activation="silu")
+        else:
+            y = self.conv1d(packed.transpose(1, 2))[:, :, : x.size(1)]
+            y = F.silu(y.transpose(1, 2))
+        q, k, v = y.reshape(*x.shape[:2], 3, -1, self.d).unbind(2)
         g = -self.A_log.float().exp() * F.softplus(
             self.in_proj_a(x).float() + self.dt_bias
         )
-        out = delta_rule(q, k, v, g, self.in_proj_b(x).sigmoid())
+        beta = self.in_proj_b(x).sigmoid()
+        if use_fla:
+            out = fla_delta_rule(q, k, v, g, beta)
+            gate = self.in_proj_z(x).reshape_as(out)
+            gated = rms_norm_gated(out, gate, self.norm.weight, None, eps=1e-6)
+            return self.out_proj(gated.flatten(2))
+        out = delta_rule(q, k, v, g, beta)
         normalized = F.rms_norm(out, (self.d,), self.norm.weight.float(), eps=1e-6)
         gated = normalized.flatten(2) * F.silu(self.in_proj_z(x).float())
         return self.out_proj(gated.to(v.dtype))
@@ -231,8 +275,8 @@ class DecoderBlock(nn.Module):
     def __init__(self, c, index):
         super().__init__()
         w, d = c.hidden_size, c.intermediate_size
-        self.input_layernorm = RMSNorm(w)
-        self.post_attention_layernorm = RMSNorm(w)
+        self.input_layernorm = RMSNorm(w, c.use_fla)
+        self.post_attention_layernorm = RMSNorm(w, c.use_fla)
         if index % 4 == 3:
             self.self_attn = Attention(c)
         else:

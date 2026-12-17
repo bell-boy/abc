@@ -168,12 +168,61 @@ At 224 pixels each camera uses 49 features plus two boundary tokens. Three
 cameras, a projected state token and the end-of-text action cue leave 101
 prompt tokens at the default sequence length of 256.
 
+#### Three A100s on Lonestar6
+
+Inside an existing allocation, use a fixed snapshot containing
+`train/<task>/<episode>`, `val/<episode>`, `norm_stats.json` and the
+Qwen weights as `model.safetensors`. Each validation episode needs its own
+task metadata. Ensure TorchCodec can load FFmpeg's shared libraries.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=3 \
+    -m scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb
+```
+
+The shared trainer defaults to one batch per update and FP32 gradient
+communication. DDP buckets default to 64 MiB for VLA and 256 MiB for
+DiT. Use `--accumulation-steps`, `--ddp-bf16` and `--ddp-bucket-mb` to tune them.
+
+The LS6 launcher samples tasks uniformly, uses BF16 gradient communication
+and allows direct PCIe transfers across sockets. Use `--fp32-reduce` for
+FP32 communication. Without FLA it defaults to 20 examples per GPU and
+one batch per update. Validation and checkpointing run at the last step.
+
+For the high-throughput Qwen preset on three 40 GiB A100s, run
+
+```bash
+uv pip install -r abc_minimal/qwen/requirements-fla.txt
+python -m torch.distributed.run --standalone --nproc-per-node=3 \
+  -m scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb --fla
+```
+
+At the default 192 tokens, `--fla` selects 32 examples per GPU and eight
+accumulation steps. The launcher sets `NCCL_PROTO=Simple` and enables
+expandable CUDA memory segments unless already configured. The first
+invocation compiles and tunes Triton kernels. Use `--seq-len 256` for
+prompts over 37 tokens and keep the same sequence length when loading
+a checkpoint. Outside the launcher, set `ABC_QWEN_FLA=1` to enable only
+the Qwen kernels. Run `python -m unittest tests.test_qwen_fla` on a BF16
+GPU to compare outputs and gradients.
+
+In the 192-token FLA preset, each rank averages gradients over eight batches and synchronizes them on
+the last backward pass. One optimizer step now uses 768 examples across
+the three GPUs. To keep the original 84 examples per update, use
+`--batch-size 28 --accumulation-steps 1`. The learning rate, warmup,
+validation and checkpoint schedules count optimizer steps. Compare runs
+at equal sample counts when tuning these settings. Checkpoint topology
+records the accumulated batch size per rank to preserve the sample stream.
+
+#### Other VLA options
+
 Use `--vla-model.backbone.no-train-vision` to freeze either vision tower.
 Use `--compile-vision` to compile the selected vision tower during VLA training.
 
-Run the small CPU parity test with
-`uv run --with transformers==5.5.4 python -m unittest discover -s tests`.
-It uses random weights and needs no model download.
+Run the CPU reference and accumulation tests without `fla-core` installed.
+Transformers can otherwise select Triton kernels for CPU tensors.
+Use `uv run --with transformers==5.5.4 python -m unittest tests.test_qwen tests.test_accumulation`.
+The parity test uses random weights and needs no model download.
 
 The `--prompt.*` subtask and operator options apply to the VLA as to the DiT;
 neither has been validated for it. `--fsdp` shards parameters, gradients, and

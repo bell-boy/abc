@@ -1,5 +1,6 @@
 """Fixed-resolution Qwen VLA using the official tokenizer and local weights."""
 
+import os
 from pathlib import Path
 
 import torch
@@ -34,7 +35,7 @@ class QwenVLABackbone(nn.Module):
     ):
         super().__init__()
         self.config = config
-        self.model_config = model_config or QwenConfig()
+        self.model_config = model_config or QwenConfig(use_fla=os.getenv("ABC_QWEN_FLA") == "1")
         self.qwen_model = QwenModel(self.model_config).to(parameter_dtype)
         if config.load_base_checkpoint:
             if not config.checkpoint:
