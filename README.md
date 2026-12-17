@@ -168,6 +168,19 @@ At 224 pixels each camera uses 49 features plus two boundary tokens. Three
 cameras, a projected state token and the end-of-text action cue leave 101
 prompt tokens at the default sequence length of 256.
 
+#### Downloading ABC-130K on Lonestar6
+
+From the repository root, `tacc_scripts/submit.sh` submits a four-job Slurm
+array. It uses `TACC_ACCOUNT` (default `CCR25016`) and reads Hugging Face
+credentials from `HF_TOKEN` or `$HF_HOME/token`. Set `ABC_NOTIFY_EMAIL`
+before submission to receive a one-time notification for the first ready
+task with validation data. Check the paths in `tacc_scripts/env.sh` and
+provide `$SCRATCH/vla_vs_wam/cache/norm_stats.json` for a new cache.
+
+The downloader writes per-task caches and pooled `train_real` and
+`val_real` links under `$SCRATCH/vla_vs_wam/abc_130k`. The training
+launcher below expects a separately prepared snapshot.
+
 #### Three A100s on Lonestar6
 
 Inside an existing allocation, use a fixed snapshot containing
@@ -177,7 +190,7 @@ task metadata. Ensure TorchCodec can load FFmpeg's shared libraries.
 
 ```bash
 python -m torch.distributed.run --standalone --nproc-per-node=3 \
-    -m scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb
+    -m tacc_scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb
 ```
 
 The shared trainer defaults to one batch per update and FP32 gradient
@@ -194,7 +207,7 @@ For the high-throughput Qwen preset on three 40 GiB A100s, run
 ```bash
 uv pip install -r abc_minimal/qwen/requirements-fla.txt
 python -m torch.distributed.run --standalone --nproc-per-node=3 \
-  -m scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb --fla
+  -m tacc_scripts.train_qwen_ls6 "$SNAPSHOT" "$OUTPUT" --steps 50 --wandb --fla
 ```
 
 At the default 192 tokens, `--fla` selects 32 examples per GPU and eight

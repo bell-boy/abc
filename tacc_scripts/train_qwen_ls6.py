@@ -2,7 +2,7 @@
 
 Run inside an LS6 A100 allocation from the repository root:
     python -m torch.distributed.run --standalone --nproc-per-node=3 \
-        -m scripts.train_qwen_ls6 SNAPSHOT OUTPUT --wandb
+        -m tacc_scripts.train_qwen_ls6 SNAPSHOT OUTPUT --wandb
 The snapshot must also contain norm_stats.json and model.safetensors.
 """
 
